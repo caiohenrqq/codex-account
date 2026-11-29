@@ -19,6 +19,7 @@ import tomllib
 
 # Entries each account keeps for itself: every login file (auth*) and these. Everything else links into the shared home.
 PRIVATE = {"app-server-control", "app-server-daemon", "tmp", ".tmp"}
+__version__ = "0.1.0"
 FILE_AUTH = 'cli_auth_credentials_store="file"'
 SQLITE = re.compile(r"(.+\.sqlite)(-wal|-shm|-journal)?")
 SQLITE_SUFFIXES = ("", "-wal", "-shm", "-journal")
@@ -28,6 +29,7 @@ Usage:
   codex-account <account> login                    sign <account> in (checks the email matches)
   codex-account list                               show the accounts and who each is signed in as
   codex-account migrate                            move a login out of the shared home (one-time)
+  codex-account --version                          print the version
 """
 
 
@@ -49,7 +51,7 @@ def load_config():
         with path.open("rb") as stream:
             config = tomllib.load(stream)
     except FileNotFoundError:
-        raise SystemExit(f"No config at {path}. See config.example.toml.")
+        raise SystemExit(f"No config at {path}. See the Quick start in the README.")
     accounts = {name: email.lower() for name, email in config.get("accounts", {}).items()}
     if not accounts:
         raise SystemExit(f"{path} lists no [accounts].")
@@ -134,7 +136,10 @@ def set_aside(path, aside):
 
 
 def hub_users(shared):
-    """PIDs of running Codex processes that use the shared home itself as their home."""
+    """PIDs of running Codex processes that use the shared home itself as their home, or None where that can't be
+    checked (no /proc, as on macOS)."""
+    if not Path("/proc/self/environ").exists():
+        return None
     users = []
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit() or int(proc.name) == os.getpid():
@@ -168,6 +173,10 @@ def migrate(accounts, shared):
     users = hub_users(shared)
     if users:
         raise SystemExit(f"Codex is running on the shared home (PIDs {users}). Exit it, then migrate again.")
+    if users is None:
+        answer = input("Can't check for running Codex sessions here. Have you exited all of them? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            raise SystemExit("Nothing changed.")
     home = data_dir() / account
     home.mkdir(parents=True, exist_ok=True)
     stale = home / "auth.json"
@@ -223,6 +232,9 @@ def main():
     args = sys.argv[1:]
     if args[:1] in (["-h"], ["--help"], ["help"]):
         print(USAGE, end="")
+        return 0
+    if args[:1] in (["-V"], ["--version"]):
+        print(f"codex-account {__version__}")
         return 0
     accounts, default = load_config()
     shared = shared_home()
