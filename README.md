@@ -19,9 +19,9 @@ $ codex-account list
 * personal     me@gmail.com                     signed in
   work         me@company.com                   signed in
 
-$ codex-account personal                    # interactive Codex, personal account
+$ codex-account personal                         # interactive Codex, personal account
 $ codex-account work exec "fix the flaky test"   # meanwhile, another terminal, work account
-$ codex-account work resume --last          # resume any session, from either account
+$ codex-account work resume --last               # resume any session, from either account
 ```
 
 ## Why
