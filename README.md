@@ -51,7 +51,7 @@ Codex CLI keeps a single login per Codex home (`~/.codex`). Using a second accou
 **1. Install** (a single file in `~/.local/bin`, which should be on your `PATH`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/caiohenrqq/codex-account/v0.2.0/codex-account -o ~/.local/bin/codex-account
+curl -fsSL https://raw.githubusercontent.com/caiohenrqq/codex-account/v0.1.0/codex-account -o ~/.local/bin/codex-account
 chmod +x ~/.local/bin/codex-account
 ```
 

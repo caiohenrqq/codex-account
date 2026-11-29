@@ -21,7 +21,7 @@ import tomllib
 
 # Entries each account keeps for itself: every login file (auth*) and these. Everything else links into the shared home.
 PRIVATE = {"app-server-control", "app-server-daemon", "tmp", ".tmp"}
-__version__ = "0.2.0"
+__version__ = "0.1.0"
 FILE_AUTH = 'cli_auth_credentials_store="file"'
 SQLITE = re.compile(r"(.+\.sqlite)(-wal|-shm|-journal)?")
 SQLITE_SUFFIXES = ("", "-wal", "-shm", "-journal")
