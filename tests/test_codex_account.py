@@ -347,16 +347,13 @@ class CodexAccountTest(unittest.TestCase):
         self.assertIsNone(summary["work"]["error"])
         self.assertNotIn("secret", result.stdout + result.stderr)
 
-    def test_usage_reports_missing_fields_as_unknown(self):
+    def test_usage_reports_an_unexpected_response_as_unknown(self):
         result = self.run_tool("usage", "work", "--json", FAKE_USAGE_WORK="missing")
 
         self.assertNotEqual(result.returncode, 0)
         summary = json.loads(result.stdout)["work"]
-        self.assertIsNone(summary["can_run"])
-        self.assertIsNone(summary["five_hour"])
-        self.assertEqual(summary["weekly"]["percent_left"], 0)
-        self.assertEqual(summary["reset_credits"], {"available_count": 1, "credits": None})
-        self.assertEqual(summary["error"], "incomplete usage data")
+        self.assertEqual(summary["error"], "unexpected app-server response")
+        self.assertEqual({value for key, value in summary.items() if key != "error"}, {None})
 
     def test_list_with_usage_keeps_both_rows_when_one_account_fails(self):
         result = self.run_tool("list", "--usage", FAKE_USAGE_PERSONAL="error")
