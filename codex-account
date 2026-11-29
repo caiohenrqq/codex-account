@@ -9,6 +9,7 @@ is swapped, so sessions on different accounts can run at the same time.
 import base64
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,8 @@ import tomllib
 # Entries each account keeps for itself: every login file (auth*) and these. Everything else links into the shared home.
 PRIVATE = {"app-server-control", "app-server-daemon", "tmp", ".tmp"}
 FILE_AUTH = 'cli_auth_credentials_store="file"'
+SQLITE = re.compile(r"(.+\.sqlite)(-wal|-shm|-journal)?")
+SQLITE_SUFFIXES = ("", "-wal", "-shm", "-journal")
 USAGE = """\
 Usage:
   codex-account [<account>] [Codex arguments...]   run Codex as <account> (default: the config's default)
@@ -100,11 +103,11 @@ def merge(source, target, aside):
     """
     if not (source.exists() or source.is_symlink()):
         return  # already moved with its database
-    if ".sqlite" in source.name:
-        database = source.name.split(".sqlite")[0] + ".sqlite"
-        suffixes = ("", "-wal", "-shm", "-journal")
-        kept = any((target.parent / (database + suffix)).exists() for suffix in suffixes)
-        for suffix in suffixes:
+    sqlite = SQLITE.fullmatch(source.name)
+    if sqlite:
+        database = sqlite.group(1)
+        kept = any((target.parent / (database + suffix)).exists() for suffix in SQLITE_SUFFIXES)
+        for suffix in SQLITE_SUFFIXES:
             member = source.parent / (database + suffix)
             if member.exists():
                 if kept:
