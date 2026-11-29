@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-11-29)
 
 - **`usage`** reads plans, usage windows and reset credits for one or all accounts, with optional JSON output.
 - **`list --usage`** adds the 5-hour and weekly windows to the account list.
