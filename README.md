@@ -34,7 +34,7 @@ Whatever doesn't win is kept in `~/.local/share/codex-cli-accounts/.set-aside/`.
 Requires Python 3.11 or newer and Codex CLI on your `PATH`. On Linux, the `migrate` safety check reads `/proc`.
 
 ```sh
-git clone <this repo> ~/src/codex-account
+git clone https://github.com/caiohenrqq/codex-account.git ~/src/codex-account
 ln -s ~/src/codex-account/codex-account ~/.local/bin/codex-account
 mkdir -p ~/.config/codex-account
 cp ~/src/codex-account/config.example.toml ~/.config/codex-account/config.toml
