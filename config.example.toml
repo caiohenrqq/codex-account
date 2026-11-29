@@ -1,0 +1,8 @@
+# ~/.config/codex-account/config.toml
+# The account used when you run codex-account without an account name. Optional.
+default = "personal"
+
+# name = "the email that account signs in with" (checked on every launch)
+[accounts]
+personal = "you@example.com"
+work = "you@company.example"

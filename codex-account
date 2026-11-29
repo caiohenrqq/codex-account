@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Run Codex with several ChatGPT accounts side by side, sharing one local history.
+
+Each account gets its own Codex home holding only its login (auth.json) and its app-server daemon state. Everything
+else in it (config, skills, sessions, history databases) is a link into the shared home, ~/.codex by default. Nothing
+is swapped, so sessions on different accounts can run at the same time.
+"""
+
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+
+# Entries each account keeps for itself: every login file (auth*) and these. Everything else links into the shared home.
+PRIVATE = {"app-server-control", "app-server-daemon", "tmp", ".tmp"}
+FILE_AUTH = 'cli_auth_credentials_store="file"'
+USAGE = """\
+Usage:
+  codex-account [<account>] [Codex arguments...]   run Codex as <account> (default: the config's default)
+  codex-account <account> login                    sign <account> in (checks the email matches)
+  codex-account list                               show the accounts and who each is signed in as
+  codex-account migrate                            move a login out of the shared home (one-time)
+"""
+
+
+def config_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "codex-account"
+
+
+def data_dir():
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "codex-cli-accounts"
+
+
+def shared_home():
+    return Path(os.environ.get("CODEX_SHARED_HOME") or Path.home() / ".codex").expanduser().resolve()
+
+
+def load_config():
+    path = config_dir() / "config.toml"
+    try:
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        raise SystemExit(f"No config at {path}. See config.example.toml.")
+    accounts = {name: email.lower() for name, email in config.get("accounts", {}).items()}
+    if not accounts:
+        raise SystemExit(f"{path} lists no [accounts].")
+    default = config.get("default")
+    if default is not None and default not in accounts:
+        raise SystemExit(f"{path}: default {default!r} is not one of the accounts.")
+    return accounts, default
+
+
+def signed_in_email(auth_path):
+    """The email in a Codex login file, or None when there is no readable login."""
+    try:
+        token = json.loads(auth_path.read_bytes())["tokens"]["id_token"]
+        payload = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["email"].lower()
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
+def private(name):
+    return name.startswith("auth") or name in PRIVATE
+
+
+def link_shared(home, shared):
+    """Make every non-private entry of the account home a link into the shared home.
+
+    Codex may have created a real file or folder in the account home (say, a database it did not find). If the shared
+    home has no such entry, the account's one moves there; otherwise it is kept aside, never deleted.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    shared.mkdir(parents=True, exist_ok=True)
+    aside = home.parent / ".set-aside" / home.name / time.strftime("%Y%m%d-%H%M%S")
+    for entry in sorted(home.iterdir()):
+        if not private(entry.name) and not entry.is_symlink():
+            merge(entry, shared / entry.name, aside / entry.name)
+    for target in sorted(shared.iterdir()):
+        if private(target.name):
+            continue
+        link = home / target.name
+        if link.is_symlink() and link.resolve() == target.resolve():
+            continue
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(target)
+
+
+def merge(source, target, aside):
+    """Move source to target. Folders merge entry by entry; of two files the newer stays, the other goes aside.
+
+    SQLite files always keep the shared copy: a database, its -wal and its -shm only make sense together.
+    """
+    if not (source.exists() or source.is_symlink()):
+        return  # already moved with its database
+    if ".sqlite" in source.name:
+        database = source.name.split(".sqlite")[0] + ".sqlite"
+        suffixes = ("", "-wal", "-shm", "-journal")
+        kept = any((target.parent / (database + suffix)).exists() for suffix in suffixes)
+        for suffix in suffixes:
+            member = source.parent / (database + suffix)
+            if member.exists():
+                if kept:
+                    set_aside(member, aside.parent / member.name)
+                else:
+                    shutil.move(member, target.parent / member.name)
+    elif not (target.exists() or target.is_symlink()):
+        shutil.move(source, target)
+    elif source.is_dir() and not source.is_symlink() and target.is_dir():
+        for entry in sorted(source.iterdir()):
+            merge(entry, target / entry.name, aside / entry.name)
+        source.rmdir()
+    else:
+        older, newer = sorted((source, target), key=lambda path: path.lstat().st_mtime)
+        set_aside(older, aside)
+        if newer is source:
+            shutil.move(source, target)
+
+
+def set_aside(path, aside):
+    aside.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(path, aside)
+    print(f"codex-account: kept {path.name} aside in {aside}", file=sys.stderr)
+
+
+def hub_users(shared):
+    """PIDs of running Codex processes that use the shared home itself as their home."""
+    users = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit() or int(proc.name) == os.getpid():
+            continue
+        try:
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+            environ = dict(
+                item.split(b"=", 1) for item in (proc / "environ").read_bytes().split(b"\0") if b"=" in item
+            )
+        except OSError:
+            continue
+        if not argv or os.path.basename(argv[0].decode(errors="replace")) != "codex":
+            continue
+        home = environ.get(b"CODEX_HOME")
+        home = Path(home.decode()) if home is not None else Path.home() / ".codex"
+        if home.expanduser().resolve() == shared:
+            users.append(int(proc.name))
+    return users
+
+
+def migrate(accounts, shared):
+    """Move a login left in the shared home (by the old, swapping launcher) into its account's home."""
+    hub_auth = shared / "auth.json"
+    email = signed_in_email(hub_auth)
+    if email is None:
+        print("Nothing to migrate: the shared home holds no login.")
+        return 0
+    account = next((name for name, address in accounts.items() if address == email), None)
+    if account is None:
+        raise SystemExit("The shared home is signed in to an account that is not in the config.")
+    users = hub_users(shared)
+    if users:
+        raise SystemExit(f"Codex is running on the shared home (PIDs {users}). Exit it, then migrate again.")
+    home = data_dir() / account
+    home.mkdir(parents=True, exist_ok=True)
+    stale = home / "auth.json"
+    if stale.exists():
+        # The shared home's copy is the newest: the old launcher saved the active login there.
+        stale.replace(home / "auth.json.before-migrate")
+    shutil.move(hub_auth, stale)
+    link_shared(home, shared)
+    print(f"Moved the {account} login into {home}. Plain `codex` is now signed out; use codex-account.")
+    return 0
+
+
+def codex_command(args):
+    if args[:1] in (["login"], ["logout"]):
+        return ["codex", args[0], "-c", FILE_AUTH, *args[1:]]
+    # The interactive and resume entry points start a background daemon by default; keep each run self-contained.
+    if args[:1] in (["resume"], ["fork"], ["agents"]):
+        return ["codex", args[0], "--no-daemon", "-c", FILE_AUTH, *args[1:]]
+    if not args or args[0].startswith("-"):
+        return ["codex", "--no-daemon", "-c", FILE_AUTH, *args]
+    return ["codex", "-c", FILE_AUTH, *args]
+
+
+def run(account, args, accounts, shared):
+    if signed_in_email(shared / "auth.json") is not None:
+        raise SystemExit("The shared home still holds a login. Run `codex-account migrate` once first.")
+    home = data_dir() / account
+    os.umask(0o077)
+    link_shared(home, shared)
+    auth = home / "auth.json"
+    if args[:1] != ["login"]:
+        email = signed_in_email(auth)
+        if email is None:
+            raise SystemExit(f"{account} is not signed in. Run `codex-account {account} login`.")
+        if email != accounts[account]:
+            raise SystemExit(f"{account}'s home is signed in as a different account than the config says.")
+    code = subprocess.call(codex_command(args), env=dict(os.environ, CODEX_HOME=str(home)))
+    if args[:1] == ["login"] and signed_in_email(auth) not in (None, accounts[account]):
+        auth.unlink()
+        raise SystemExit(f"That login is not {accounts[account]}; it was removed from {account}.")
+    return code
+
+
+def list_accounts(accounts, default):
+    for name, email in accounts.items():
+        current = signed_in_email(data_dir() / name / "auth.json")
+        state = "signed in" if current == email else "signed in as another account" if current else "signed out"
+        print(f"{'*' if name == default else ' '} {name:<12} {email:<32} {state}")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"], ["help"]):
+        print(USAGE, end="")
+        return 0
+    accounts, default = load_config()
+    shared = shared_home()
+    if args[:1] == ["list"]:
+        return list_accounts(accounts, default)
+    if args[:1] == ["migrate"]:
+        return migrate(accounts, shared)
+    if args and args[0] in accounts:
+        return run(args[0], args[1:], accounts, shared)
+    if default is None:
+        print(USAGE, end="", file=sys.stderr)
+        return 2
+    return run(default, args, accounts, shared)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as error:
+        sys.exit(f"codex-account: {error}")
