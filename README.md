@@ -21,7 +21,6 @@ $ codex-account list
 
 $ codex-account personal                         # interactive Codex, personal account
 $ codex-account work exec "fix the flaky test"   # meanwhile, another terminal, work account
-$ codex-account work resume --last               # resume any session, from either account
 ```
 
 ## Why
@@ -75,6 +74,10 @@ personal = "me@gmail.com"       # name = the email that account signs in with
 work = "me@company.com"
 ```
 
+Each entry in the `[accounts]` table maps a name to an email string. Names use ASCII letters, digits, underscores
+and hyphens, with no leading hyphen. Launcher command names and Codex subcommands such as `list`, `usage`,
+`login`, `exec` and `resume` are reserved. If you set `default`, it must be a string naming one of your accounts.
+
 **3. Sign each account in once:**
 
 ```sh
@@ -92,10 +95,33 @@ If `~/.codex` is already signed in (from plain `codex` or a swapping script), ru
 | `codex-account [args…]` | Does the same for the config's `default` account |
 | `codex-account <account> login` | Signs that account in, and checks it's the email in your config |
 | `codex-account list` | Shows every account and who it's signed in as (`*` marks the default) |
+| `codex-account list --usage` | Adds the 5-hour and weekly usage windows to each row |
+| `codex-account usage [account] [--json]` | Shows the plan, whether the account can run now, its usage windows, the limit reason if any, and available reset credits with expiry |
 | `codex-account migrate` | Moves a login out of `~/.codex` into its account's home (one-time) |
 | `codex-account --version` | Prints the version |
 
 Any argument that isn't an account name or one of these commands goes to `codex` as-is. To use `codex-account` everywhere, you can add `alias codex=codex-account` to your shell profile.
+
+### Checking usage
+
+`codex-account usage` checks every account. Use `codex-account usage work` to check just `work`. Both `usage` and
+`list --usage` read the limits through Codex without spending usage. They show the percentage left in each window
+and when it resets in your local time. If a check fails, you'll still see the other accounts, and the command exits
+with a nonzero status.
+
+Add `--json` to `usage` for a summary keyed by account name. Reset and expiry times are Unix timestamps in seconds.
+Unknown values are `null`, and an account's `error` field is `null` when the check succeeds.
+
+### Resuming on another account
+
+Sessions live in the shared history. Use the account name and session ID to resume a specific session on that account.
+
+```sh
+codex-account <account> exec resume <session-id> …
+```
+
+A resumed session can repeat actions it already took. With parallel runs, `--last` can pick a different session
+from the one you intended to resume.
 
 ## How it works
 

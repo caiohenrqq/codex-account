@@ -3,6 +3,7 @@
 default = "personal"
 
 # name = "the email that account signs in with" (checked on every launch)
+# Use letters, digits, underscores and hyphens (no leading hyphen or reserved command name).
 [accounts]
 personal = "you@example.com"
 work = "you@company.example"

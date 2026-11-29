@@ -7,10 +7,12 @@ is swapped, so sessions on different accounts can run at the same time.
 """
 
 import base64
+from datetime import datetime
 import json
 import os
 import re
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -23,11 +25,25 @@ __version__ = "0.1.0"
 FILE_AUTH = 'cli_auth_credentials_store="file"'
 SQLITE = re.compile(r"(.+\.sqlite)(-wal|-shm|-journal)?")
 SQLITE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+ACCOUNT_NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*")
+# Launcher commands and top-level Codex v0.172.0 subcommands (including aliases).
+COMMANDS = {
+    "list", "migrate", "usage", "help",
+    "a", "agents", "app", "app-server", "apply", "archive", "cloud", "cloud-tasks", "completion",
+    "debug", "delete", "doctor", "e", "exec", "exec-server", "execpolicy", "features", "fork",
+    "git-credential", "login", "logout", "mcp", "migrate-nfs-db", "migrate-rollouts", "plugin",
+    "queue", "remote-control", "responses-api-proxy", "resume", "review", "sandbox", "tcp-tunnel",
+    "unarchive", "update",
+}
+USAGE_TIMEOUT = 20
+WINDOWS = {"five_hour": (300, "5 h"), "weekly": (10080, "weekly")}
+SHARED_LOGIN = "The shared home still holds a login. Run `codex-account migrate` once first."
 USAGE = """\
 Usage:
   codex-account [<account>] [Codex arguments...]   run Codex as <account> (default: the config's default)
   codex-account <account> login                    sign <account> in (checks the email matches)
-  codex-account list                               show the accounts and who each is signed in as
+  codex-account list [--usage]                     show accounts and sign-in status, with usage windows if requested
+  codex-account usage [<account>] [--json]         show usage limits and reset credits for one account or all
   codex-account migrate                            move a login out of the shared home (one-time)
   codex-account --version                          print the version
 """
@@ -52,13 +68,28 @@ def load_config():
             config = tomllib.load(stream)
     except FileNotFoundError:
         raise SystemExit(f"No config at {path}. See the Quick start in the README.")
-    accounts = {name: email.lower() for name, email in config.get("accounts", {}).items()}
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise SystemExit(f"{path}: invalid TOML: {error}") from None
+    accounts = config.get("accounts", {})
+    if not isinstance(accounts, dict):
+        raise SystemExit(f"{path}: [accounts] must be a table mapping names to email strings.")
     if not accounts:
         raise SystemExit(f"{path} lists no [accounts].")
+    for name, email in accounts.items():
+        if ACCOUNT_NAME.fullmatch(name) is None:
+            raise SystemExit(f"{path}: unsafe account name {name!r}. Use letters, digits, underscores or hyphens "
+                             "(no leading hyphen).")
+        if name in COMMANDS:
+            raise SystemExit(f"{path}: account name {name!r} is reserved for a command.")
+        if not isinstance(email, str):
+            raise SystemExit(f"{path}: the email for account {name!r} must be a string.")
     default = config.get("default")
-    if default is not None and default not in accounts:
-        raise SystemExit(f"{path}: default {default!r} is not one of the accounts.")
-    return accounts, default
+    if default is not None:
+        if not isinstance(default, str):
+            raise SystemExit(f"{path}: default must be a string.")
+        if default not in accounts:
+            raise SystemExit(f"{path}: default {default!r} is not one of the accounts.")
+    return {name: email.lower() for name, email in accounts.items()}, default
 
 
 def signed_in_email(auth_path):
@@ -203,19 +234,26 @@ def codex_command(args):
     return ["codex", "-c", FILE_AUTH, *args]
 
 
+def login_problem(account, expected, auth):
+    email = signed_in_email(auth)
+    if email is None:
+        return f"{account} is not signed in. Run `codex-account {account} login`."
+    if email != expected:
+        return f"{account}'s home is signed in as a different account than the config says."
+    return None
+
+
 def run(account, args, accounts, shared):
     if signed_in_email(shared / "auth.json") is not None:
-        raise SystemExit("The shared home still holds a login. Run `codex-account migrate` once first.")
+        raise SystemExit(SHARED_LOGIN)
     home = data_dir() / account
     os.umask(0o077)
     link_shared(home, shared)
     auth = home / "auth.json"
     if args[:1] != ["login"]:
-        email = signed_in_email(auth)
-        if email is None:
-            raise SystemExit(f"{account} is not signed in. Run `codex-account {account} login`.")
-        if email != accounts[account]:
-            raise SystemExit(f"{account}'s home is signed in as a different account than the config says.")
+        problem = login_problem(account, accounts[account], auth)
+        if problem:
+            raise SystemExit(problem)
     code = subprocess.call(codex_command(args), env=dict(os.environ, CODEX_HOME=str(home)))
     if args[:1] == ["login"] and signed_in_email(auth) not in (None, accounts[account]):
         auth.unlink()
@@ -223,12 +261,179 @@ def run(account, args, accounts, shared):
     return code
 
 
-def list_accounts(accounts, default):
+class UsageError(Exception):
+    """An app-server failure safe to show to the user."""
+
+
+def rpc_messages(stream, deadline):
+    """Read newline-delimited messages without blocking past the deadline."""
+    pending = b""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        line, newline, rest = pending.partition(b"\n")
+        if newline:
+            pending = rest
+            yield json.loads(line)
+            continue
+        if not select.select([stream], [], [], remaining)[0]:
+            raise TimeoutError
+        chunk = os.read(stream.fileno(), 65536)
+        if not chunk:
+            raise UsageError("app-server closed before replying")
+        pending += chunk
+
+
+def rpc_reply(messages, request_id):
+    for message in messages:
+        if isinstance(message, dict) and message.get("id") == request_id:
+            if "error" in message or "result" not in message:
+                raise UsageError("app-server request failed")
+            return message["result"]
+
+
+def read_rate_limits(home):
+    deadline = time.monotonic() + USAGE_TIMEOUT
+    with subprocess.Popen(
+        codex_command(["app-server"]),
+        env=dict(os.environ, CODEX_HOME=str(home)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as server:
+        messages = rpc_messages(server.stdout, deadline)
+
+        def send(method, **fields):
+            message = {"jsonrpc": "2.0", "method": method, **fields}
+            server.stdin.write(json.dumps(message).encode() + b"\n")
+            server.stdin.flush()
+
+        try:
+            send("initialize", id=1, params={"clientInfo": {"name": "codex-account", "version": __version__}})
+            rpc_reply(messages, 1)
+            send("initialized")
+            send("account/rateLimits/read", id=2)
+            return rpc_reply(messages, 2)
+        finally:
+            try:
+                server.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                server.wait(timeout=min(0.5, max(0, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                server.terminate()
+                try:
+                    server.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+
+
+def local_time(epoch):
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(sep=" ", timespec="minutes")
+
+
+def summarize_usage(result):
+    """The parts of an `account/rateLimits/read` result worth showing, in the launcher's own shape."""
+    limits = result["rateLimits"]
+    # Codex names the windows primary and secondary; their length says which is which.
+    windows = {window["windowDurationMins"]: window for window in (limits["primary"], limits["secondary"])}
+    resets = result["rateLimitResetCredits"]
+    return {
+        "plan": limits["planType"],
+        "can_run": result["ordinaryUsageAllowed"],
+        **{
+            key: {"percent_left": 100 - windows[minutes]["usedPercent"], "resets_at": windows[minutes]["resetsAt"]}
+            for key, (minutes, _) in WINDOWS.items()
+        },
+        "limit_reason": limits["rateLimitReachedType"],
+        "reset_credits": {
+            "available_count": resets["availableCount"],
+            "credits": [
+                {"title": credit["title"], "expires_at": credit["expiresAt"]}
+                for credit in resets["credits"]
+                if credit["status"] == "available"
+            ],
+        },
+        "error": None,
+    }
+
+
+def account_usage(account, email, shared):
+    """One account's usage summary. Any failure leaves every field unknown and says why, never stopping the others."""
+    try:
+        if signed_in_email(shared / "auth.json") is not None:
+            raise UsageError(SHARED_LOGIN)
+        home = data_dir() / account
+        problem = login_problem(account, email, home / "auth.json")
+        if problem:
+            raise UsageError(problem)
+        os.umask(0o077)
+        return summarize_usage(read_rate_limits(home))
+    except UsageError as error:
+        reason = str(error)
+    except TimeoutError:
+        reason = "app-server timed out"
+    except OSError:
+        reason = "could not communicate with app-server"
+    except (ValueError, KeyError, TypeError):
+        reason = "unexpected app-server response"
+    return dict.fromkeys(("plan", "can_run", *WINDOWS, "limit_reason", "reset_credits"), None) | {"error": reason}
+
+
+def format_window(window):
+    if window is None:
+        return "unknown"
+    return f"{window['percent_left']}% left, resets {local_time(window['resets_at'])}"
+
+
+def print_usage(account, summary):
+    if summary["error"]:
+        print(f"{account}\n  Usage: unknown ({summary['error']})")
+        return
+    print(f"{account} ({summary['plan']})")
+    print(f"  Can run now: {'yes' if summary['can_run'] else 'no'}")
+    for key, (_, label) in WINDOWS.items():
+        print(f"  {label}: {format_window(summary[key])}")
+    if summary["limit_reason"]:
+        print(f"  Limit reason: {summary['limit_reason']}")
+    resets = summary["reset_credits"]
+    print(f"  Reset credits: {resets['available_count']} available")
+    for credit in resets["credits"]:
+        print(f"    {credit['title']} (expires {local_time(credit['expires_at'])})")
+
+
+def usage(args, accounts, shared):
+    as_json = "--json" in args
+    if as_json:
+        args.remove("--json")
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        raise SystemExit("Usage: codex-account usage [account] [--json]")
+    if args and args[0] not in accounts:
+        raise SystemExit(f"Unknown account {args[0]!r}. Run `codex-account list` to see the accounts.")
+    summaries = {name: account_usage(name, accounts[name], shared) for name in (args or accounts)}
+    if as_json:
+        print(json.dumps(summaries, indent=2))
+    else:
+        for name, summary in summaries.items():
+            print_usage(name, summary)
+    return int(any(summary["error"] for summary in summaries.values()))
+
+
+def list_accounts(accounts, default, shared=None):
+    failed = False
     for name, email in accounts.items():
         current = signed_in_email(data_dir() / name / "auth.json")
         state = "signed in" if current == email else "signed in as another account" if current else "signed out"
-        print(f"{'*' if name == default else ' '} {name:<12} {email:<32} {state}")
-    return 0
+        row = f"{'*' if name == default else ' '} {name:<12} {email:<32} {state}"
+        if shared is not None:
+            summary = account_usage(name, email, shared)
+            failed |= summary["error"] is not None
+            row += "".join(f"  |  {label}: {format_window(summary[key])}" for key, (_, label) in WINDOWS.items())
+        print(row)
+    return int(failed)
 
 
 def main():
@@ -242,7 +447,11 @@ def main():
     accounts, default = load_config()
     shared = shared_home()
     if args[:1] == ["list"]:
+        if args[1:] == ["--usage"]:
+            return list_accounts(accounts, default, shared)
         return list_accounts(accounts, default)
+    if args[:1] == ["usage"]:
+        return usage(args[1:], accounts, shared)
     if args[:1] == ["migrate"]:
         return migrate(accounts, shared)
     if args and args[0] in accounts:

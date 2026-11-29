@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`usage`** reads plans, usage windows and reset credits for one or all accounts, with optional JSON output.
+- **`list --usage`** adds the 5-hour and weekly windows to the account list.
+- **Config checks** report invalid TOML, invalid value types, unsafe account names and names reserved for commands.
+- **Resuming sessions** is now covered in the README, including how to pick a specific account and session.
+
 ## 0.1.0 (2026-11-29)
 
 First release.
