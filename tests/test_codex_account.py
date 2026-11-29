@@ -16,8 +16,74 @@ SCRIPT = Path(__file__).resolve().parent.parent / "codex-account"
 FAKE_CODEX = textwrap.dedent(
     """\
     #!/usr/bin/env python3
-    import base64, json, os, sys, time
+    import base64, json, os, select, signal, sys, time
     home = os.environ["CODEX_HOME"]
+    account = os.path.basename(home)
+    if sys.argv[-1:] == ["app-server"]:
+        mode = os.environ.get("FAKE_USAGE_" + account.upper())
+        stdin = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
+
+        def log(event):
+            with open(os.environ["FAKE_TRACE"], "a") as trace:
+                print(json.dumps(event), file=trace)
+
+        def receive():
+            request = json.loads(stdin.readline())
+            log(request)
+            return request
+
+        def send(**message):
+            print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+        log({"home": home, "args": sys.argv[1:], "pid": os.getpid()})
+        initialize = receive()
+        assert initialize["method"] == "initialize"
+        if select.select([stdin], [], [], 0.05)[0]:
+            raise RuntimeError("another request arrived before the initialize reply")
+        send(method="account/updated", params={"token": "secret-notification"})
+        send(id=initialize["id"], result={})
+        assert receive() == {"jsonrpc": "2.0", "method": "initialized"}
+        read = receive()
+        assert read["method"] == "account/rateLimits/read"
+        send(method="account/rateLimits/updated", params={"token": "secret-notification"})
+        if mode == "timeout":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(60)
+        elif mode == "error":
+            print("secret-stderr", file=sys.stderr)
+            send(id=read["id"], error={"code": -32603, "message": "secret-error"})
+        else:
+            result = {
+                "accountId": "secret-account-id",
+                "ordinaryUsageAllowed": account == "personal",
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 40 if account == "personal" else 100,
+                        "windowDurationMins": 10080,
+                        "resetsAt": 1700604800,
+                    },
+                    "secondary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1700018000},
+                    "planType": "plus",
+                    "rateLimitReachedType": None if account == "personal" else "rate_limit_reached",
+                    "credits": {"balance": "secret-balance"},
+                },
+                "rateLimitResetCredits": {
+                    "availableCount": 1,
+                    "credits": [
+                        {"title": "Full reset", "status": "available", "expiresAt": 1702592000,
+                         "id": "secret-credit-id"},
+                        {"title": "Old reset", "status": "redeemed", "expiresAt": 1702592000},
+                    ],
+                },
+            }
+            if mode == "missing":
+                del result["ordinaryUsageAllowed"]
+                del result["rateLimits"]["secondary"]
+                result["rateLimitResetCredits"]["credits"] = None
+            send(id=read["id"], result=result)
+        assert stdin.read() == b""
+        log({"closed": account})
+        sys.exit(0)
     if sys.argv[1:2] == ["login"]:
         payload = base64.urlsafe_b64encode(json.dumps({"email": os.environ["FAKE_EMAIL"]}).encode()).decode()
         with open(os.path.join(home, "auth.json"), "w") as stream:
@@ -36,23 +102,32 @@ def login_file(email):
 
 class CodexAccountTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.shared = self.root / "shared"
         self.accounts = self.root / "data" / "codex-cli-accounts"
         (self.root / "config" / "codex-account").mkdir(parents=True)
-        (self.root / "config" / "codex-account" / "config.toml").write_text(
+        self.config = self.root / "config" / "codex-account" / "config.toml"
+        self.config.write_text(
             'default = "personal"\n[accounts]\npersonal = "me@personal.test"\nwork = "me@work.test"\n'
         )
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         (bin_dir / "codex").write_text(FAKE_CODEX)
         (bin_dir / "codex").chmod(0o755)
+        self.trace = self.root / "app-server.jsonl"
+        home = self.root / "home"
+        home.mkdir()
         self.env = dict(
             os.environ,
+            HOME=str(home),
             PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             XDG_CONFIG_HOME=str(self.root / "config"),
             XDG_DATA_HOME=str(self.root / "data"),
             CODEX_SHARED_HOME=str(self.shared),
+            FAKE_TRACE=str(self.trace),
+            TZ="UTC0",
         )
         self.write(self.shared / "config.toml", "model = 'shared'")
         self.write(self.accounts / "personal" / "auth.json", login_file("me@personal.test"))
@@ -62,13 +137,22 @@ class CodexAccountTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def run_tool(self, *args, answer="", **env):
+    def run_tool(self, *args, answer="", usage_timeout=None, **env):
+        invocation = [sys.executable]
+        if usage_timeout is not None:
+            invocation.extend([
+                "-c",
+                "import runpy, sys; sys.argv = sys.argv[1:]; "
+                "main = runpy.run_path(sys.argv[0])['main']; "
+                f"main.__globals__['USAGE_TIMEOUT'] = {usage_timeout!r}; sys.exit(main())",
+            ])
         return subprocess.run(
-            [sys.executable, str(SCRIPT), *args],
+            [*invocation, str(SCRIPT), *args],
             env={**self.env, **env},
             capture_output=True,
             text=True,
             input=answer,
+            timeout=30,
         )
 
     def ran(self, result):
@@ -170,10 +254,174 @@ class CodexAccountTest(unittest.TestCase):
     def test_lists_who_each_account_is_signed_in_as(self):
         (self.accounts / "work" / "auth.json").unlink()
 
-        listing = self.run_tool("list").stdout
+        result = self.run_tool("list")
 
-        self.assertRegex(listing, r"\* personal\s+me@personal.test\s+signed in")
-        self.assertRegex(listing, r"work\s+me@work.test\s+signed out")
+        self.assertEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r"\* personal\s+me@personal.test\s+signed in")
+        self.assertRegex(result.stdout, r"work\s+me@work.test\s+signed out")
+        self.assertFalse(self.trace.exists())
+
+    def test_usage_sends_only_the_read_exchange_to_the_named_account(self):
+        result = self.run_tool("usage", "work", TZ="AST4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started, initialize, initialized, read, closed = map(json.loads, self.trace.read_text().splitlines())
+        self.assertEqual(started["home"], str(self.accounts / "work"))
+        self.assertEqual(started["args"], ["-c", 'cli_auth_credentials_store="file"', "app-server"])
+        self.assertEqual(initialize, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"clientInfo": {"name": "codex-account", "version": "0.2.0"}},
+        })
+        self.assertEqual(initialized, {"jsonrpc": "2.0", "method": "initialized"})
+        self.assertEqual(read, {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
+        self.assertEqual(closed, {"closed": "work"})
+        self.assertIn("work (plus)\n  Can run now: no", result.stdout)
+        self.assertIn("5 h: 75% left, resets 2023-11-14 23:13-04:00", result.stdout)
+        self.assertIn("weekly: 0% left, resets 2023-11-21 18:13-04:00", result.stdout)
+        self.assertIn("Limit reason: rate_limit_reached", result.stdout)
+        self.assertIn("Full reset (expires 2023-12-14 18:13-04:00)", result.stdout)
+        self.assertNotIn("Old reset", result.stdout)
+
+    def test_usage_json_summarizes_all_accounts(self):
+        result = self.run_tool("usage", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = {
+            "plan": "plus", "can_run": True,
+            "five_hour": {"percent_left": 75, "resets_at": 1700018000},
+            "weekly": {"percent_left": 60, "resets_at": 1700604800},
+            "limit_reason": None,
+            "reset_credits": {
+                "available_count": 1,
+                "credits": [{"title": "Full reset", "expires_at": 1702592000}],
+            },
+            "error": None,
+        }
+        self.assertEqual(json.loads(result.stdout), {
+            "personal": expected,
+            "work": {
+                **expected, "can_run": False, "limit_reason": "rate_limit_reached",
+                "weekly": {"percent_left": 0, "resets_at": 1700604800},
+            },
+        })
+        self.assertNotIn("secret", result.stdout + result.stderr)
+
+    def test_usage_checks_each_identity_before_starting_codex(self):
+        self.write(self.accounts / "personal" / "auth.json", login_file("me@work.test"))
+        (self.accounts / "work" / "auth.json").unlink()
+
+        result = self.run_tool("usage", "--json")
+
+        self.assertNotEqual(result.returncode, 0)
+        summary = json.loads(result.stdout)
+        self.assertIn("different account", summary["personal"]["error"])
+        self.assertIn("not signed in", summary["work"]["error"])
+        self.assertIsNone(summary["personal"]["can_run"])
+        self.assertFalse(self.trace.exists())
+
+    def test_usage_never_starts_codex_with_a_shared_login(self):
+        self.write(self.shared / "auth.json", login_file("me@work.test"))
+
+        result = self.run_tool("usage", "work", "--json")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("shared home still holds a login", json.loads(result.stdout)["work"]["error"])
+        self.assertFalse(self.trace.exists())
+
+    def test_usage_timeout_kills_the_server_and_continues(self):
+        result = self.run_tool("usage", "--json", usage_timeout=0.75, FAKE_USAGE_PERSONAL="timeout")
+
+        self.assertNotEqual(result.returncode, 0)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["personal"]["error"], "app-server timed out")
+        self.assertIsNone(summary["work"]["error"])
+        started = json.loads(self.trace.read_text().splitlines()[0])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(started["pid"], 0)
+
+    def test_usage_hides_error_payload_and_continues(self):
+        result = self.run_tool("usage", "--json", FAKE_USAGE_PERSONAL="error")
+
+        self.assertNotEqual(result.returncode, 0)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["personal"]["error"], "app-server request failed")
+        self.assertIsNone(summary["personal"]["weekly"])
+        self.assertIsNone(summary["work"]["error"])
+        self.assertNotIn("secret", result.stdout + result.stderr)
+
+    def test_usage_reports_missing_fields_as_unknown(self):
+        result = self.run_tool("usage", "work", "--json", FAKE_USAGE_WORK="missing")
+
+        self.assertNotEqual(result.returncode, 0)
+        summary = json.loads(result.stdout)["work"]
+        self.assertIsNone(summary["can_run"])
+        self.assertIsNone(summary["five_hour"])
+        self.assertEqual(summary["weekly"]["percent_left"], 0)
+        self.assertEqual(summary["reset_credits"], {"available_count": 1, "credits": None})
+        self.assertEqual(summary["error"], "incomplete usage data")
+
+    def test_list_with_usage_keeps_both_rows_when_one_account_fails(self):
+        result = self.run_tool("list", "--usage", FAKE_USAGE_PERSONAL="error")
+
+        self.assertNotEqual(result.returncode, 0)
+        personal, work = result.stdout.splitlines()
+        self.assertRegex(personal, r"\* personal\s+me@personal.test\s+signed in")
+        self.assertIn("5 h: unknown  |  weekly: unknown", personal)
+        self.assertRegex(work, r"work\s+me@work.test\s+signed in")
+        self.assertIn("5 h: 75% left, resets 2023-11-15 03:13+00:00", work)
+        self.assertIn("weekly: 0% left, resets 2023-11-21 22:13+00:00", work)
+
+    def test_usage_rejects_an_unknown_account(self):
+        result = self.run_tool("usage", "missing")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unknown account 'missing'", result.stderr)
+        self.assertFalse(self.trace.exists())
+
+    def assert_config_error(self, config, message):
+        self.config.write_text(config)
+        result = self.run_tool("list")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(self.config), result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_config_reports_invalid_toml(self):
+        self.assert_config_error("[accounts", "invalid TOML")
+
+    def test_config_requires_accounts_to_be_a_table(self):
+        self.assert_config_error('accounts = ["work"]', "[accounts] must be a table")
+
+    def test_config_requires_email_values_to_be_strings(self):
+        for value in ("123", "true", "[]", "{}"):
+            with self.subTest(value=value):
+                self.assert_config_error(f"[accounts]\nwork = {value}", "email for account 'work' must be a string")
+
+    def test_config_requires_a_string_default(self):
+        for value in ("123", "true", "[]", "{}"):
+            with self.subTest(value=value):
+                self.assert_config_error(f'default = {value}\n[accounts]\nwork = "x@y"', "default must be a string")
+
+    def test_config_requires_a_configured_default(self):
+        self.assert_config_error('default = "other"\n[accounts]\nwork = "x@y"', "default 'other' is not one")
+
+    def test_config_rejects_unsafe_account_names(self):
+        for name in ("", ".", "..", ".hidden", "../work", "work/personal", "work..other", "-work", "work account"):
+            with self.subTest(name=name):
+                self.assert_config_error(f'[accounts]\n"{name}" = "x@y"', f"unsafe account name {name!r}")
+
+    def test_config_rejects_command_names(self):
+        for name in ("list", "migrate", "usage", "help", "login", "logout", "resume", "exec", "app-server",
+                     "fork", "agents", "review", "e"):
+            with self.subTest(name=name):
+                self.assert_config_error(f'[accounts]\n{name} = "x@y"', f"account name {name!r} is reserved")
+
+    def test_config_accepts_identifiers_and_case_insensitive_emails(self):
+        self.config.write_text('default = "Work_2-CLI"\n[accounts]\nWork_2-CLI = "ME@WORK.TEST"')
+        self.write(self.accounts / "Work_2-CLI" / "auth.json", login_file("me@work.test"))
+
+        result = self.run_tool("list")
+
+        self.assertEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r"\* Work_2-CLI\s+me@work.test\s+signed in")
 
 
 if __name__ == "__main__":
