@@ -12,6 +12,9 @@ import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "codex-account"
+VERSION = subprocess.run(
+    [sys.executable, SCRIPT, "--version"], capture_output=True, text=True, check=True
+).stdout.split()[-1]
 
 FAKE_CODEX = textwrap.dedent(
     """\
@@ -269,7 +272,7 @@ class CodexAccountTest(unittest.TestCase):
         self.assertEqual(started["args"], ["-c", 'cli_auth_credentials_store="file"', "app-server"])
         self.assertEqual(initialize, {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"clientInfo": {"name": "codex-account", "version": "0.2.0"}},
+            "params": {"clientInfo": {"name": "codex-account", "version": VERSION}},
         })
         self.assertEqual(initialized, {"jsonrpc": "2.0", "method": "initialized"})
         self.assertEqual(read, {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
