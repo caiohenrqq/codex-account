@@ -1,69 +1,186 @@
+<div align="center">
+
 # codex-account
 
-Run [Codex CLI](https://github.com/openai/codex) with more than one ChatGPT account on the same machine, such as a personal and a work account, **at the same time**, while keeping one shared local history.
+**Run [OpenAI Codex CLI](https://github.com/openai/codex) with several ChatGPT accounts at the same time, sharing one history.**
 
-```sh
-codex-account personal               # interactive Codex as your personal account
-codex-account work exec "fix the bug" # a non-interactive run as your work account, in parallel
-codex-account resume --last          # the default account
+Personal and work accounts, side by side, with no logging out and in.
+
+[![test](https://github.com/caiohenrqq/codex-account/actions/workflows/test.yml/badge.svg)](https://github.com/caiohenrqq/codex-account/actions/workflows/test.yml)
+[![release](https://img.shields.io/github/v/release/caiohenrqq/codex-account)](https://github.com/caiohenrqq/codex-account/releases)
+[![python](https://img.shields.io/badge/python-3.11%2B-3776ab)](https://www.python.org/)
+[![platforms](https://img.shields.io/badge/platforms-linux%20%7C%20macOS-lightgrey)](#requirements)
+[![license](https://img.shields.io/github/license/caiohenrqq/codex-account)](LICENSE)
+
+</div>
+
+```console
+$ codex-account list
+* personal     me@gmail.com                     signed in
+  work         me@company.com                   signed in
+
+$ codex-account personal                    # interactive Codex, personal account
+$ codex-account work exec "fix the flaky test"   # meanwhile, another terminal, work account
+$ codex-account work resume --last          # resume any session, from either account
 ```
 
-## How it works
+## Why
 
-Each account gets its own Codex home (`CODEX_HOME`), under `~/.local/share/codex-cli-accounts/<account>/`.
+Codex CLI keeps a single login per Codex home (`~/.codex`). Using a second account means one of these:
+- **Logging out and in** every time you switch.
+- **A script that swaps `auth.json`.** Only one account can run at a time, and a switch mid-session can pull the login out from under a running session.
+- **Separate `CODEX_HOME` folders.** Each one has its own history, config and skills, so nothing carries over between accounts.
 
-- **Private to each account:** its login (`auth.json` and every other `auth*` file), its app-server daemon state and its temp folders.
-- **Shared:** everything else (`config.toml`, skills, hooks, `sessions/`, `history.jsonl` and the history databases). These entries are symlinks into one shared home, `~/.codex` by default.
+`codex-account` gives each account its own home holding only its login, and shares everything else. Accounts run in parallel, and your sessions, config and skills are the same everywhere.
 
-So a session started on one account can be resumed on another, and nothing is ever swapped. Two accounts never fight over one login file, and running both at once is safe.
+## Features
 
-On every launch the script:
-1. links any new shared entry into the account home;
-2. checks that the account's login is the email listed in your config, so a home can never quietly run as the wrong account;
-3. runs `codex` with that account's home.
+- **Parallel accounts:** run `personal` and `work` at the same time, in different terminals or agents.
+- **One shared history:** start a session on one account and `resume` it on another. Config, skills, hooks and prompts are shared too.
+- **Never the wrong account:** every launch checks that the home's login is the email in your config. A `login` to the wrong account is undone on the spot.
+- **Nothing is deleted:** if an account home already has files, they're merged into the shared home, and whatever doesn't win is set aside. SQLite databases are never mixed.
+- **A single file:** one Python script with no dependencies. It passes your arguments straight to `codex`.
 
-When an account home has real files where shared links belong, they are merged into the shared home:
-- **Folders:** merged entry by entry.
-- **Ordinary files:** the newer copy wins.
-- **SQLite databases** (`.sqlite`, `-wal`, `-shm`): the shared copy always wins.
+## Requirements
 
-Whatever doesn't win is kept in `~/.local/share/codex-cli-accounts/.set-aside/`. Nothing is deleted.
+- Linux or macOS. Windows isn't supported, because it relies on symlinks.
+- Python 3.11 or newer.
+- [Codex CLI](https://github.com/openai/codex) on your `PATH`.
 
-## Install
+## Quick start
 
-Requires Python 3.11 or newer and Codex CLI on your `PATH`. On Linux, the `migrate` safety check reads `/proc`.
+**1. Install** (a single file in `~/.local/bin`, which should be on your `PATH`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/caiohenrqq/codex-account/v0.1.0/codex-account -o ~/.local/bin/codex-account
+chmod +x ~/.local/bin/codex-account
+```
+
+<details>
+<summary>Or clone it, to update with <code>git pull</code></summary>
 
 ```sh
 git clone https://github.com/caiohenrqq/codex-account.git ~/src/codex-account
 ln -s ~/src/codex-account/codex-account ~/.local/bin/codex-account
-mkdir -p ~/.config/codex-account
-cp ~/src/codex-account/config.example.toml ~/.config/codex-account/config.toml
-$EDITOR ~/.config/codex-account/config.toml
+```
+</details>
+
+**2. List your accounts** in `~/.config/codex-account/config.toml`:
+
+```toml
+default = "personal"            # used when you don't name an account (optional)
+
+[accounts]
+personal = "me@gmail.com"       # name = the email that account signs in with
+work = "me@company.com"
 ```
 
-Then sign each account in once:
+**3. Sign each account in once:**
 
 ```sh
 codex-account personal login
 codex-account work login
-codex-account list
 ```
 
-`login` checks that you signed in to the email the config lists, and removes the login if you didn't.
+If `~/.codex` is already signed in (from plain `codex` or a swapping script), run `codex-account migrate` first. See [Coming from a single login or a swapping script](#coming-from-a-single-login-or-a-swapping-script).
 
-## Moving from a swapping launcher
+## Usage
 
-Older launchers kept every account in `~/.codex` and swapped `auth.json` on each switch. That meant a single lock that stopped two accounts from running together. If `~/.codex/auth.json` still holds a login:
+| Command | What it does |
+|---|---|
+| `codex-account <account> [args…]` | Runs `codex [args…]` as that account, for example `codex-account work exec "…"` |
+| `codex-account [args…]` | Does the same for the config's `default` account |
+| `codex-account <account> login` | Signs that account in, and checks it's the email in your config |
+| `codex-account list` | Shows every account and who it's signed in as (`*` marks the default) |
+| `codex-account migrate` | Moves a login out of `~/.codex` into its account's home (one-time) |
+| `codex-account --version` | Prints the version |
 
-1. Exit every Codex session and daemon that uses `~/.codex`. `migrate` refuses while one is running and lists their PIDs.
-2. Run `codex-account migrate`. It moves that login into its account's home and keeps the account's older copy as `auth.json.before-migrate`.
+Any argument that isn't an account name or one of these commands goes to `codex` as-is. To use `codex-account` everywhere, you can add `alias codex=codex-account` to your shell profile.
 
-Afterwards plain `codex` (without this script) is signed out on purpose. If it were signed in too, the same login token could live in two places, and one of them would eventually be signed out. Use `codex-account`, or alias `codex` to it.
+## How it works
+
+```text
+~/.codex/                          shared home: config.toml, skills/, sessions/, history databases…
+~/.local/share/codex-cli-accounts/
+├── personal/   auth.json  (private)   config.toml → ~/.codex/config.toml, sessions/ → ~/.codex/sessions, …
+└── work/       auth.json  (private)   config.toml → ~/.codex/config.toml, sessions/ → ~/.codex/sessions, …
+```
+
+`codex-account work …` runs `codex` with `CODEX_HOME=~/.local/share/codex-cli-accounts/work`.
+
+- **Private to each account:** its login files (`auth*`), its app-server daemon state and its temp folders.
+- **Shared:** everything else is a symlink into `~/.codex`, refreshed on every launch, so entries Codex adds later are shared too.
+
+The swapping-launcher problem can't happen: no file is swapped, and no lock is needed.
+
+If an account home already holds real files where links belong, they're merged into the shared home first:
+- **Folders:** merged entry by entry.
+- **Ordinary files:** the newer copy wins.
+- **SQLite databases** (`.sqlite`, `-wal`, `-shm`, `-journal`): the shared copy always wins. A database's files are never split up.
+
+Anything that doesn't win goes to `~/.local/share/codex-cli-accounts/.set-aside/`.
+
+## Coming from a single login or a swapping script
+
+If `~/.codex/auth.json` holds a login, `codex-account` refuses to run until you migrate:
+
+1. Exit every Codex session that uses `~/.codex`, including the background daemon (`codex app-server daemon stop`). On Linux, `migrate` checks this itself and lists any PIDs still running. On macOS, it asks you to confirm.
+2. Run `codex-account migrate`. The login moves into its account's home. If that home already held an older copy, it's kept as `auth.json.before-migrate`.
+
+Afterwards, plain `codex` is signed out on purpose. If it stayed signed in, the same login token would live in two places, and when one copy refreshes the token, the other gets signed out.
+
+## FAQ
+
+<details>
+<summary><b>Does each account see the other's sessions?</b></summary>
+
+Yes. That's the point: history, sessions and config are shared, and only the login is separate. If you want fully separate histories, give each account its own plain `CODEX_HOME` instead.
+</details>
+
+<details>
+<summary><b>Can I run the same account twice at once?</b></summary>
+
+Yes. That's ordinary Codex behaviour: two sessions in one Codex home.
+</details>
+
+<details>
+<summary><b>Is my login sent anywhere?</b></summary>
+
+No. The script only reads the email inside your local `auth.json` to check it's the right account. It never sends anything over the network: Codex itself does all the signing in.
+</details>
+
+<details>
+<summary><b>How do I go back to a single account?</b></summary>
+
+1. Exit Codex.
+2. Move one account's `auth.json` back to `~/.codex/auth.json`.
+3. Delete `~/.local/share/codex-cli-accounts/`. The account folders hold only symlinks and login files; your history stays in `~/.codex`.
+</details>
+
+## Troubleshooting
+
+| Message | Fix |
+|---|---|
+| `The shared home still holds a login` | Run `codex-account migrate` once. |
+| `Codex is running on the shared home (PIDs …)` | Exit those sessions, or the daemon (`codex app-server daemon stop`), then migrate again. |
+| `<account> is not signed in` | Run `codex-account <account> login`. |
+| `…signed in as a different account than the config says` | Check the email in `config.toml`, or sign that account in again. |
+| `No config at …` | Create `~/.config/codex-account/config.toml` (see [Quick start](#quick-start)). |
 
 ## Fair use
 
-This is for people who genuinely have several accounts, such as personal and work. Don't use it to rotate accounts in order to get around usage limits; check OpenAI's terms for your plans.
+This tool is for people who genuinely use several accounts, such as personal and work. Don't use it to rotate accounts in order to get around usage limits. Check OpenAI's terms for the plans you use.
+
+This is an independent project, not affiliated with or endorsed by OpenAI.
+
+## Contributing
+
+Issues and pull requests are welcome. Run the tests with:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
 
 ## License
 
-MIT
+[MIT](LICENSE)
