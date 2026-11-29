@@ -174,7 +174,10 @@ def migrate(accounts, shared):
     if users:
         raise SystemExit(f"Codex is running on the shared home (PIDs {users}). Exit it, then migrate again.")
     if users is None:
-        answer = input("Can't check for running Codex sessions here. Have you exited all of them? [y/N] ")
+        try:
+            answer = input("Can't check for running Codex sessions here. Have you exited all of them? [y/N] ")
+        except EOFError:
+            answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             raise SystemExit("Nothing changed.")
     home = data_dir() / account

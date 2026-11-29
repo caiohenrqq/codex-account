@@ -62,13 +62,13 @@ class CodexAccountTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def run_tool(self, *args, **env):
+    def run_tool(self, *args, answer="", **env):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
             env={**self.env, **env},
             capture_output=True,
             text=True,
-            input="",
+            input=answer,
         )
 
     def ran(self, result):
@@ -160,7 +160,8 @@ class CodexAccountTest(unittest.TestCase):
         self.write(self.shared / "auth.json", login_file("me@work.test"))
         self.assertNotEqual(self.run_tool("work", "exec", "x").returncode, 0)
 
-        self.assertEqual(self.run_tool("migrate").returncode, 0)
+        # Without /proc (macOS) migrate asks for confirmation instead of checking for running sessions.
+        self.assertEqual(self.run_tool("migrate", answer="y\n").returncode, 0)
 
         self.assertFalse((self.shared / "auth.json").exists())
         self.assertTrue((self.accounts / "work" / "auth.json.before-migrate").exists())
