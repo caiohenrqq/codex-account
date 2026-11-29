@@ -335,121 +335,74 @@ def local_time(epoch):
     return datetime.fromtimestamp(epoch).astimezone().isoformat(sep=" ", timespec="minutes")
 
 
-def timestamp(value):
-    if type(value) is int:
-        try:
-            local_time(value)
-            return value
-        except (OSError, OverflowError, ValueError):
-            pass
-    return None
-
-
-def display_text(value):
-    if isinstance(value, str):
-        return "".join(char if char.isprintable() else " " for char in value).strip() or None
-    return None
-
-
-def summarize_usage(result, summary):
-    """Copy the requested fields into the public summary."""
-    if not isinstance(result, dict) or not isinstance(result.get("rateLimits"), dict):
-        raise UsageError("incomplete usage data")
+def summarize_usage(result):
+    """The parts of an `account/rateLimits/read` result worth showing, in the launcher's own shape."""
     limits = result["rateLimits"]
-    summary["plan"] = display_text(limits.get("planType"))
-    allowed = result.get("ordinaryUsageAllowed")
-    summary["can_run"] = allowed if isinstance(allowed, bool) else None
-    reason = limits.get("rateLimitReachedType")
-    summary["limit_reason"] = display_text(reason)
-
-    for field in ("primary", "secondary"):
-        window = limits.get(field)
-        if not isinstance(window, dict):
-            continue
-        for key, (minutes, _) in WINDOWS.items():
-            if window.get("windowDurationMins") == minutes:
-                used = window.get("usedPercent")
-                summary[key] = {
-                    "percent_left": max(0, min(100, 100 - used)) if type(used) is int else None,
-                    "resets_at": timestamp(window.get("resetsAt")),
-                }
-
-    resets = result.get("rateLimitResetCredits")
-    if isinstance(resets, dict):
-        count = resets.get("availableCount")
-        if type(count) is int and count >= 0:
-            details = resets.get("credits")
-            credits = None
-            if isinstance(details, list):
-                credits = []
-                for credit in details:
-                    if not isinstance(credit, dict) or credit.get("status") != "available":
-                        continue
-                    expiry = timestamp(credit.get("expiresAt"))
-                    if expiry is not None or ("expiresAt" in credit and credit["expiresAt"] is None):
-                        credits.append({"title": display_text(credit.get("title")), "expires_at": expiry})
-            summary["reset_credits"] = {"available_count": count, "credits": credits}
-
-    if (any(summary[key] is None for key in ("plan", "can_run", "reset_credits", *WINDOWS))
-            or any(None in summary[key].values() for key in WINDOWS)
-            or "rateLimitReachedType" not in limits
-            or (reason is not None and summary["limit_reason"] is None)):
-        raise UsageError("incomplete usage data")
+    # Codex names the windows primary and secondary; their length says which is which.
+    windows = {window["windowDurationMins"]: window for window in (limits["primary"], limits["secondary"])}
+    resets = result["rateLimitResetCredits"]
+    return {
+        "plan": limits["planType"],
+        "can_run": result["ordinaryUsageAllowed"],
+        **{
+            key: {"percent_left": 100 - windows[minutes]["usedPercent"], "resets_at": windows[minutes]["resetsAt"]}
+            for key, (minutes, _) in WINDOWS.items()
+        },
+        "limit_reason": limits["rateLimitReachedType"],
+        "reset_credits": {
+            "available_count": resets["availableCount"],
+            "credits": [
+                {"title": credit["title"], "expires_at": credit["expiresAt"]}
+                for credit in resets["credits"]
+                if credit["status"] == "available"
+            ],
+        },
+        "error": None,
+    }
 
 
 def account_usage(account, email, shared):
-    summary = dict.fromkeys(("plan", "can_run", *WINDOWS, "limit_reason", "reset_credits", "error"))
-    home = data_dir() / account
+    """One account's usage summary. Any failure leaves every field unknown and says why, never stopping the others."""
     try:
         if signed_in_email(shared / "auth.json") is not None:
             raise UsageError(SHARED_LOGIN)
+        home = data_dir() / account
         problem = login_problem(account, email, home / "auth.json")
         if problem:
             raise UsageError(problem)
         os.umask(0o077)
-        summarize_usage(read_rate_limits(home), summary)
+        return summarize_usage(read_rate_limits(home))
     except UsageError as error:
-        summary["error"] = str(error)
+        reason = str(error)
     except TimeoutError:
-        summary["error"] = "app-server timed out"
+        reason = "app-server timed out"
     except OSError:
-        summary["error"] = "could not communicate with app-server"
-    except (ValueError, RecursionError):
-        summary["error"] = "invalid app-server response"
-    return summary
+        reason = "could not communicate with app-server"
+    except (ValueError, KeyError, TypeError):
+        reason = "unexpected app-server response"
+    return dict.fromkeys(("plan", "can_run", *WINDOWS, "limit_reason", "reset_credits"), None) | {"error": reason}
 
 
 def format_window(window):
     if window is None:
         return "unknown"
-    left, reset = window["percent_left"], window["resets_at"]
-    percent = f"{left}% left" if left is not None else "percent left unknown"
-    return f"{percent}, resets {local_time(reset) if reset is not None else 'at an unknown time'}"
+    return f"{window['percent_left']}% left, resets {local_time(window['resets_at'])}"
 
 
 def print_usage(account, summary):
-    allowed = summary["can_run"]
-    can_run = "unknown" if allowed is None else "yes" if allowed else "no"
-    print(f"{account} ({summary['plan'] or 'unknown plan'})")
-    print(f"  Can run now: {can_run}")
+    if summary["error"]:
+        print(f"{account}\n  Usage: unknown ({summary['error']})")
+        return
+    print(f"{account} ({summary['plan']})")
+    print(f"  Can run now: {'yes' if summary['can_run'] else 'no'}")
     for key, (_, label) in WINDOWS.items():
         print(f"  {label}: {format_window(summary[key])}")
     if summary["limit_reason"]:
         print(f"  Limit reason: {summary['limit_reason']}")
     resets = summary["reset_credits"]
-    if resets is None:
-        print("  Reset credits: unknown")
-    else:
-        count, credits = resets["available_count"], resets["credits"] or []
-        print(f"  Reset credits: {count} available")
-        for credit in credits:
-            expiry = credit["expires_at"]
-            expires = f"expires {local_time(expiry)}" if expiry is not None else "no expiry"
-            print(f"    {credit['title'] or 'Reset credit'} ({expires})")
-        if len(credits) < count:
-            print(f"    Expiry unknown for {count - len(credits)} credit(s)")
-    if summary["error"]:
-        print(f"  Usage: unknown ({summary['error']})")
+    print(f"  Reset credits: {resets['available_count']} available")
+    for credit in resets["credits"]:
+        print(f"    {credit['title']} (expires {local_time(credit['expires_at'])})")
 
 
 def usage(args, accounts, shared):
