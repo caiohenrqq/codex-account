@@ -7,3 +7,9 @@ default = "personal"
 [accounts]
 personal = "you@example.com"
 work = "you@company.example"
+
+# Optional: keep part of an account's usage in reserve, as a percentage left in its 5-hour or weekly window.
+# [stop, warn]: below `warn` a run warns; at or below `stop` new sessions refuse to start and a running one is
+# interrupted (it stays resumable). A single number sets both.
+[reserve]
+work = [10, 15]

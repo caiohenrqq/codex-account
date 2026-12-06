@@ -56,6 +56,8 @@ FAKE_CODEX = textwrap.dedent(
             print("secret-stderr", file=sys.stderr)
             send(id=read["id"], error={"code": -32603, "message": "secret-error"})
         else:
+            left_file = os.environ.get("FAKE_LEFT_" + account.upper())
+            left = int(open(left_file).read()) if left_file else None
             result = {
                 "accountId": "secret-account-id",
                 "ordinaryUsageAllowed": account == "personal",
@@ -79,6 +81,9 @@ FAKE_CODEX = textwrap.dedent(
                     ],
                 },
             }
+            if left is not None:
+                for window in ("primary", "secondary"):
+                    result["rateLimits"][window]["usedPercent"] = 100 - left
             if mode == "missing":
                 del result["ordinaryUsageAllowed"]
                 del result["rateLimits"]["secondary"]
@@ -92,6 +97,10 @@ FAKE_CODEX = textwrap.dedent(
         with open(os.path.join(home, "auth.json"), "w") as stream:
             json.dump({"tokens": {"id_token": "h." + payload.rstrip("=") + ".s"}}, stream)
         sys.exit(0)
+    def interrupted(*_):
+        print(json.dumps({"home": os.path.basename(home), "interrupted": True}), flush=True)
+        sys.exit(130)
+    signal.signal(signal.SIGINT, interrupted)
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
     print(json.dumps({"home": os.path.basename(home), "args": sys.argv[1:]}))
     """
@@ -297,6 +306,7 @@ class CodexAccountTest(unittest.TestCase):
                 "credits": [{"title": "Full reset", "expires_at": 1702592000}],
             },
             "error": None,
+            "reserve": None,
         }
         self.assertEqual(json.loads(result.stdout), {
             "personal": expected,
@@ -383,6 +393,90 @@ class CodexAccountTest(unittest.TestCase):
         self.assertIn(str(self.config), result.stderr)
         self.assertIn(message, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+    def reserve(self, value, left):
+        self.config.write_text(self.config.read_text() + f"[reserve]\nwork = {value}\n")
+        left_file = self.root / "left"
+        left_file.write_text(str(left))
+        return left_file
+
+    def test_reserve_refuses_to_start_a_session_at_or_below_its_stop(self):
+        left = self.reserve("[10, 15]", 10)
+        result = self.run_tool("work", "exec", "hi", FAKE_LEFT_WORK=str(left))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("work has 10% left in its 5 h window", result.stderr)
+        self.assertIn("reserve stops runs at 10% left and warns at 15%", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_reserve_warns_between_stop_and_warn_and_still_runs(self):
+        left = self.reserve("[10, 15]", 15)
+        result = self.run_tool("work", "exec", "hi", FAKE_LEFT_WORK=str(left))
+        self.assertEqual(self.ran(result), {"home": "work", "args": ["-c", 'cli_auth_credentials_store="file"', "exec", "hi"]})
+        self.assertIn("work has 15% left", result.stderr)
+
+    def test_reserve_can_be_ignored_for_one_run(self):
+        left = self.reserve("12", 5)
+        result = self.run_tool("work", "exec", "hi", FAKE_LEFT_WORK=str(left), CODEX_ACCOUNT_IGNORE_RESERVE="1")
+        self.ran(result)
+        self.assertFalse(self.trace.exists())
+
+    def test_reserve_runs_with_a_notice_when_usage_is_unknown(self):
+        self.reserve("[10, 15]", 50)
+        result = self.run_tool("work", "exec", "hi", FAKE_USAGE_WORK="error")
+        self.ran(result)
+        self.assertIn("usage is unknown (app-server request failed); its reserve was not checked", result.stderr)
+
+    def test_reserve_checks_only_accounts_with_one_and_only_session_commands(self):
+        self.reserve("[10, 15]", 5)
+        self.ran(self.run_tool("personal", "exec", "hi"))
+        self.ran(self.run_tool("work", "mcp", "list"))
+        self.assertFalse(self.trace.exists())
+
+    def test_reserve_warns_once_then_interrupts_a_running_session(self):
+        left = self.reserve("[10, 15]", 50)
+        script = (
+            "import runpy, sys; sys.argv = sys.argv[1:]; main = runpy.run_path(sys.argv[0])['main']; "
+            "main.__globals__['RESERVE_INTERVAL'] = 0.3; sys.exit(main())"
+        )
+        tool = subprocess.Popen(
+            [sys.executable, "-c", script, str(SCRIPT), "work", "exec", "hi"],
+            env={**self.env, "FAKE_LEFT_WORK": str(left), "FAKE_SLEEP": "20"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(1)
+        left.write_text("14")
+        time.sleep(1.5)
+        left.write_text("9")
+        stdout, stderr = tool.communicate(timeout=15)
+        self.assertEqual(tool.returncode, 130)
+        self.assertEqual(json.loads(stdout.strip().splitlines()[-1]), {"home": "work", "interrupted": True})
+        self.assertEqual(stderr.count("work has 14% left"), 1)
+        self.assertIn("work has 9% left", stderr)
+        self.assertIn("interrupting Codex. Resume the session on another account.", stderr)
+
+    def test_usage_shows_the_reserve(self):
+        self.reserve("[10, 15]", 50)
+        text = self.run_tool("usage", "work", FAKE_LEFT_WORK=str(self.root / "left"))
+        self.assertIn("Reserve: stops runs at 10% left, warns at 15%", text.stdout)
+        data = json.loads(self.run_tool("usage", "--json").stdout)
+        self.assertEqual(data["work"]["reserve"], {"stop": 10, "warn": 15})
+        self.assertIsNone(data["personal"]["reserve"])
+
+    def test_config_validates_reserves(self):
+        for value, message in [
+            ("{ x = 1 }", "must be a percentage"),
+            ("[15, 10]", "stop percentage before the warn one"),
+            ("100", "must be a percentage"),
+            ("true", "must be a percentage"),
+            ("[1, 2, 3]", "must be a percentage"),
+        ]:
+            self.config.write_text('default = "personal"\n[accounts]\npersonal = "me@personal.test"\n'
+                                   'work = "me@work.test"\n' + f"[reserve]\nwork = {value}\n")
+            result = self.run_tool("list")
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn(message, result.stderr, value)
+        self.config.write_text('[accounts]\npersonal = "me@personal.test"\n[reserve]\nother = 10\n')
+        self.assertIn("not one of the accounts", self.run_tool("list").stderr)
 
     def test_config_reports_invalid_toml(self):
         self.assert_config_error("[accounts", "invalid TOML")
