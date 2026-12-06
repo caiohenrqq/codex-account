@@ -14,8 +14,11 @@ import re
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
+import termios
+import threading
 import time
 import tomllib
 
@@ -36,6 +39,11 @@ COMMANDS = {
     "unarchive", "update",
 }
 USAGE_TIMEOUT = 20
+# Seconds between usage checks while a session runs on an account with a reserve.
+RESERVE_INTERVAL = 300
+IGNORE_RESERVE = "CODEX_ACCOUNT_IGNORE_RESERVE"
+# Codex subcommands that run a session and so spend usage. No subcommand at all starts the interactive session.
+SESSION_COMMANDS = {"e", "exec", "fork", "resume", "review"}
 WINDOWS = {"five_hour": (300, "5 h"), "weekly": (10080, "weekly")}
 SHARED_LOGIN = "The shared home still holds a login. Run `codex-account migrate` once first."
 USAGE = """\
@@ -89,7 +97,29 @@ def load_config():
             raise SystemExit(f"{path}: default must be a string.")
         if default not in accounts:
             raise SystemExit(f"{path}: default {default!r} is not one of the accounts.")
-    return {name: email.lower() for name, email in accounts.items()}, default
+    return {name: email.lower() for name, email in accounts.items()}, default, load_reserves(path, config, accounts)
+
+
+def load_reserves(path, config, accounts):
+    """Each account's reserve as (stop, warn): the percent left at which runs stop, and at which they warn."""
+    table = config.get("reserve", {})
+    if not isinstance(table, dict):
+        raise SystemExit(f"{path}: [reserve] must be a table mapping account names to percentages.")
+    reserves = {}
+    for name, value in table.items():
+        if name not in accounts:
+            raise SystemExit(f"{path}: reserve for {name!r}, which is not one of the accounts.")
+        bounds = value if isinstance(value, list) else [value]
+        if not 1 <= len(bounds) <= 2 or not all(
+            isinstance(bound, int) and not isinstance(bound, bool) and 0 <= bound < 100 for bound in bounds
+        ):
+            raise SystemExit(f"{path}: the reserve for {name!r} must be a percentage from 0 to 99, "
+                             "or a [stop, warn] pair of them.")
+        stop, warn = bounds[0], bounds[-1]
+        if stop > warn:
+            raise SystemExit(f"{path}: the reserve for {name!r} must list the stop percentage before the warn one.")
+        reserves[name] = (stop, warn)
+    return reserves
 
 
 def signed_in_email(auth_path):
@@ -243,7 +273,7 @@ def login_problem(account, expected, auth):
     return None
 
 
-def run(account, args, accounts, shared):
+def run(account, args, accounts, shared, reserve=None):
     if signed_in_email(shared / "auth.json") is not None:
         raise SystemExit(SHARED_LOGIN)
     home = data_dir() / account
@@ -254,11 +284,118 @@ def run(account, args, accounts, shared):
         problem = login_problem(account, accounts[account], auth)
         if problem:
             raise SystemExit(problem)
-    code = subprocess.call(codex_command(args), env=dict(os.environ, CODEX_HOME=str(home)))
+    guarded = reserve is not None and spends_usage(args) and not os.environ.get(IGNORE_RESERVE)
+    if guarded:
+        check_reserve_before_launch(account, accounts[account], shared, reserve)
+    terminal = saved_terminal() if guarded else None
+    with subprocess.Popen(codex_command(args), env=dict(os.environ, CODEX_HOME=str(home))) as codex:
+        if guarded:
+            watcher = ReserveWatcher(account, accounts[account], shared, reserve, codex)
+            watcher.start()
+        try:
+            code = codex.wait()
+        finally:
+            if guarded:
+                watcher.stop()
+                if watcher.interrupted:
+                    restore_terminal(terminal)
     if args[:1] == ["login"] and signed_in_email(auth) not in (None, accounts[account]):
         auth.unlink()
         raise SystemExit(f"That login is not {accounts[account]}; it was removed from {account}.")
     return code
+
+
+def saved_terminal():
+    try:
+        return termios.tcgetattr(sys.stdin.fileno())
+    except (termios.error, OSError, ValueError):
+        return None
+
+
+def restore_terminal(saved):
+    """Undo what an interrupted Codex screen leaves on: raw input, a hidden cursor, bracketed paste, key reporting."""
+    if saved is None:
+        return
+    try:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, saved)
+        sys.stdout.write("\x1b[<u\x1b[?2004l\x1b[?25h\r\n")
+        sys.stdout.flush()
+    except (termios.error, OSError, ValueError):
+        pass
+
+
+def spends_usage(args):
+    return not args or args[0].startswith("-") or args[0] in SESSION_COMMANDS
+
+
+def reserve_level(summary, reserve):
+    """The lowest usage window and how it stands against the reserve: "stop", "warn" or None."""
+    windows = [(summary[key], label) for key, (_, label) in WINDOWS.items() if summary[key] is not None]
+    window, label = min(windows, key=lambda pair: pair[0]["percent_left"])
+    left = window["percent_left"]
+    stop, warn = reserve
+    level = "stop" if left <= stop else "warn" if left <= warn else None
+    return level, f"{left}% left in its {label} window (resets {local_time(window['resets_at'])})"
+
+
+def reserve_note(account, reserve):
+    stop, warn = reserve
+    return f"{account}'s reserve stops runs at {stop}% left" + (f" and warns at {warn}%" if warn != stop else "")
+
+
+def check_reserve_before_launch(account, email, shared, reserve):
+    summary = account_usage(account, email, shared)
+    if summary["error"]:
+        print(f"codex-account: {account}'s usage is unknown ({summary['error']}); its reserve was not checked.",
+              file=sys.stderr)
+        return
+    level, standing = reserve_level(summary, reserve)
+    if level == "stop":
+        raise SystemExit(f"{account} has {standing}. {reserve_note(account, reserve)}. Use another account, "
+                         f"or set {IGNORE_RESERVE}=1 to run anyway.")
+    if level == "warn":
+        print(f"codex-account: {account} has {standing}. {reserve_note(account, reserve)}.", file=sys.stderr)
+
+
+class ReserveWatcher:
+    """Checks usage while Codex runs: warns once near the reserve, and interrupts Codex once it reaches it.
+
+    The interrupt is the same signal as Ctrl-C, so the session stays in the history and can resume on another account.
+    """
+
+    def __init__(self, account, email, shared, reserve, codex):
+        self.account, self.email, self.shared, self.reserve, self.codex = account, email, shared, reserve, codex
+        self.done = threading.Event()
+        self.interrupted = False
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.done.set()
+        self.thread.join()
+
+    def watch(self):
+        warned = False
+        while not self.done.wait(RESERVE_INTERVAL):
+            summary = account_usage(self.account, self.email, self.shared)
+            if summary["error"] or self.done.is_set():
+                continue
+            level, standing = reserve_level(summary, self.reserve)
+            if level == "stop":
+                self.say(f"{self.account} has {standing}. {reserve_note(self.account, self.reserve)}; "
+                         f"interrupting Codex. Resume the session on another account.")
+                self.interrupted = True
+                self.codex.send_signal(signal.SIGINT)
+            elif level == "warn" and not warned:
+                warned = True
+                self.say(f"{self.account} has {standing}. {reserve_note(self.account, self.reserve)}.")
+
+    @staticmethod
+    def say(message):
+        # Codex may own the terminal, so start on a fresh line.
+        print(f"\r\ncodex-account: {message}\r", file=sys.stderr, flush=True)
 
 
 class UsageError(Exception):
@@ -399,13 +536,15 @@ def print_usage(account, summary):
         print(f"  {label}: {format_window(summary[key])}")
     if summary["limit_reason"]:
         print(f"  Limit reason: {summary['limit_reason']}")
+    if summary.get("reserve"):
+        print(f"  Reserve: stops runs at {summary['reserve']['stop']}% left, warns at {summary['reserve']['warn']}%")
     resets = summary["reset_credits"]
     print(f"  Reset credits: {resets['available_count']} available")
     for credit in resets["credits"]:
         print(f"    {credit['title']} (expires {local_time(credit['expires_at'])})")
 
 
-def usage(args, accounts, shared):
+def usage(args, accounts, shared, reserves):
     as_json = "--json" in args
     if as_json:
         args.remove("--json")
@@ -414,6 +553,9 @@ def usage(args, accounts, shared):
     if args and args[0] not in accounts:
         raise SystemExit(f"Unknown account {args[0]!r}. Run `codex-account list` to see the accounts.")
     summaries = {name: account_usage(name, accounts[name], shared) for name in (args or accounts)}
+    for name, summary in summaries.items():
+        stop_warn = reserves.get(name)
+        summary["reserve"] = None if stop_warn is None else {"stop": stop_warn[0], "warn": stop_warn[1]}
     if as_json:
         print(json.dumps(summaries, indent=2))
     else:
@@ -444,22 +586,22 @@ def main():
     if args[:1] in (["-V"], ["--version"]):
         print(f"codex-account {__version__}")
         return 0
-    accounts, default = load_config()
+    accounts, default, reserves = load_config()
     shared = shared_home()
     if args[:1] == ["list"]:
         if args[1:] == ["--usage"]:
             return list_accounts(accounts, default, shared)
         return list_accounts(accounts, default)
     if args[:1] == ["usage"]:
-        return usage(args[1:], accounts, shared)
+        return usage(args[1:], accounts, shared, reserves)
     if args[:1] == ["migrate"]:
         return migrate(accounts, shared)
     if args and args[0] in accounts:
-        return run(args[0], args[1:], accounts, shared)
+        return run(args[0], args[1:], accounts, shared, reserves.get(args[0]))
     if default is None:
         print(USAGE, end="", file=sys.stderr)
         return 2
-    return run(default, args, accounts, shared)
+    return run(default, args, accounts, shared, reserves.get(default))
 
 
 if __name__ == "__main__":

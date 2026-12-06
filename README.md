@@ -112,6 +112,23 @@ with a nonzero status.
 Add `--json` to `usage` for a summary keyed by account name. Reset and expiry times are Unix timestamps in seconds.
 Unknown values are `null`, and an account's `error` field is `null` when the check succeeds.
 
+### Keeping a reserve
+
+Add a `[reserve]` table to keep part of an account's usage for yourself. Each value is the percentage left, in either
+the 5-hour or the weekly window, whichever is lower:
+
+```toml
+[reserve]
+work = [10, 15]   # [stop, warn]; a single number sets both
+```
+
+When you start or resume a session on that account, `codex-account` checks its usage first. It warns at or below the
+warn value, and refuses to start at or below the stop value. While the session runs, it checks again every 5 minutes.
+It warns once when usage reaches the warn value. At the stop value it interrupts Codex, as Ctrl-C would, restores the
+terminal and tells you to resume the session on another account. Set `CODEX_ACCOUNT_IGNORE_RESERVE=1` to skip the
+reserve for one run. If the usage check fails, the session starts with a notice. Commands that don't run a session,
+such as `login` or `mcp`, never check. `usage` shows each account's reserve.
+
 ### Resuming on another account
 
 Sessions live in the shared history. Use the account name and session ID to resume a specific session on that account.
