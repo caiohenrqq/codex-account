@@ -10,6 +10,8 @@ work = "you@company.example"
 
 # Optional: keep part of an account's usage in reserve, as a percentage left in its 5-hour or weekly window.
 # [stop, warn]: below `warn` a run warns; at or below `stop` new sessions refuse to start and a running one is
-# interrupted (it stays resumable). A single number sets both.
+# interrupted (it stays resumable). A single number sets both. Off for accounts not listed.
+# A number or pair covers both windows; a table such as { weekly = 10 } covers only the windows it names.
 [reserve]
 work = [10, 15]
+personal = { weekly = 10 }
