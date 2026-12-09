@@ -84,6 +84,9 @@ FAKE_CODEX = textwrap.dedent(
             if left is not None:
                 for window in ("primary", "secondary"):
                     result["rateLimits"][window]["usedPercent"] = 100 - left
+            five_hour_left = os.environ.get("FAKE_FIVE_HOUR_LEFT_" + account.upper())
+            if five_hour_left:
+                result["rateLimits"]["secondary"]["usedPercent"] = 100 - int(five_hour_left)
             if mode == "missing":
                 del result["ordinaryUsageAllowed"]
                 del result["rateLimits"]["secondary"]
@@ -454,17 +457,47 @@ class CodexAccountTest(unittest.TestCase):
         self.assertIn("work has 9% left", stderr)
         self.assertIn("interrupting Codex. Resume the session on another account.", stderr)
 
+    def test_weekly_reserve_ignores_the_five_hour_window(self):
+        left = self.reserve("{ weekly = 10 }", 50)
+        result = self.run_tool("work", "exec", "hi", FAKE_LEFT_WORK=str(left), FAKE_FIVE_HOUR_LEFT_WORK="3")
+        self.ran(result)
+        self.assertNotIn("left in its", result.stderr)
+
+    def test_weekly_reserve_refuses_to_start_at_its_stop(self):
+        left = self.reserve("{ weekly = 10 }", 10)
+        result = self.run_tool("work", "exec", "hi", FAKE_LEFT_WORK=str(left), FAKE_FIVE_HOUR_LEFT_WORK="80")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("work has 10% left in its weekly window", result.stderr)
+        self.assertIn("Its weekly reserve stops runs at 10% left.", result.stderr)
+
+    def test_reserve_names_the_window_that_reaches_stop_first(self):
+        left = self.reserve("{ five_hour = [5, 20], weekly = [10, 15] }", 12)
+        result = self.run_tool("work", "exec", "hi", FAKE_LEFT_WORK=str(left), FAKE_FIVE_HOUR_LEFT_WORK="4")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("work has 4% left in its 5 h window", result.stderr)
+
     def test_usage_shows_the_reserve(self):
         self.reserve("[10, 15]", 50)
         text = self.run_tool("usage", "work", FAKE_LEFT_WORK=str(self.root / "left"))
-        self.assertIn("Reserve: stops runs at 10% left, warns at 15%", text.stdout)
+        self.assertIn("5 h reserve: stops runs at 10% left, warns at 15%", text.stdout)
+        self.assertIn("weekly reserve: stops runs at 10% left, warns at 15%", text.stdout)
         data = json.loads(self.run_tool("usage", "--json").stdout)
-        self.assertEqual(data["work"]["reserve"], {"stop": 10, "warn": 15})
+        self.assertEqual(data["work"]["reserve"], {
+            "five_hour": {"stop": 10, "warn": 15}, "weekly": {"stop": 10, "warn": 15},
+        })
         self.assertIsNone(data["personal"]["reserve"])
+
+    def test_usage_shows_a_weekly_only_reserve(self):
+        self.reserve("{ weekly = 10 }", 50)
+        data = json.loads(self.run_tool("usage", "--json").stdout)
+        self.assertEqual(data["work"]["reserve"], {"weekly": {"stop": 10, "warn": 10}})
 
     def test_config_validates_reserves(self):
         for value, message in [
-            ("{ x = 1 }", "must be a percentage"),
+            ("{ x = 1 }", "must name windows from five_hour, weekly"),
+            ("{}", "must name windows from five_hour, weekly"),
+            ("{ weekly = [15, 10] }", "stop percentage before the warn one"),
+            ("{ weekly = 100 }", "must be a percentage"),
             ("[15, 10]", "stop percentage before the warn one"),
             ("100", "must be a percentage"),
             ("true", "must be a percentage"),

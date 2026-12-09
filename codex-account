@@ -101,7 +101,10 @@ def load_config():
 
 
 def load_reserves(path, config, accounts):
-    """Each account's reserve as (stop, warn): the percent left at which runs stop, and at which they warn."""
+    """Each account's reserve as {window: (stop, warn)}: the percent left at which runs stop, and at which they warn.
+
+    A number or a [stop, warn] pair covers every window; a table such as { weekly = 10 } covers only the windows it names.
+    """
     table = config.get("reserve", {})
     if not isinstance(table, dict):
         raise SystemExit(f"{path}: [reserve] must be a table mapping account names to percentages.")
@@ -109,17 +112,28 @@ def load_reserves(path, config, accounts):
     for name, value in table.items():
         if name not in accounts:
             raise SystemExit(f"{path}: reserve for {name!r}, which is not one of the accounts.")
-        bounds = value if isinstance(value, list) else [value]
-        if not 1 <= len(bounds) <= 2 or not all(
-            isinstance(bound, int) and not isinstance(bound, bool) and 0 <= bound < 100 for bound in bounds
-        ):
-            raise SystemExit(f"{path}: the reserve for {name!r} must be a percentage from 0 to 99, "
-                             "or a [stop, warn] pair of them.")
-        stop, warn = bounds[0], bounds[-1]
-        if stop > warn:
-            raise SystemExit(f"{path}: the reserve for {name!r} must list the stop percentage before the warn one.")
-        reserves[name] = (stop, warn)
+        if isinstance(value, dict):
+            unknown = value.keys() - WINDOWS.keys()
+            if unknown or not value:
+                raise SystemExit(f"{path}: the reserve table for {name!r} must name windows from "
+                                 f"{', '.join(WINDOWS)}.")
+            reserves[name] = {key: reserve_bounds(path, name, bounds) for key, bounds in value.items()}
+        else:
+            reserves[name] = dict.fromkeys(WINDOWS, reserve_bounds(path, name, value))
     return reserves
+
+
+def reserve_bounds(path, name, value):
+    bounds = value if isinstance(value, list) else [value]
+    if not 1 <= len(bounds) <= 2 or not all(
+        isinstance(bound, int) and not isinstance(bound, bool) and 0 <= bound < 100 for bound in bounds
+    ):
+        raise SystemExit(f"{path}: the reserve for {name!r} must be a percentage from 0 to 99, "
+                         "a [stop, warn] pair of them, or a table of them by window.")
+    stop, warn = bounds[0], bounds[-1]
+    if stop > warn:
+        raise SystemExit(f"{path}: the reserve for {name!r} must list the stop percentage before the warn one.")
+    return stop, warn
 
 
 def signed_in_email(auth_path):
@@ -329,18 +343,19 @@ def spends_usage(args):
 
 
 def reserve_level(summary, reserve):
-    """The lowest usage window and how it stands against the reserve: "stop", "warn" or None."""
-    windows = [(summary[key], label) for key, (_, label) in WINDOWS.items() if summary[key] is not None]
-    window, label = min(windows, key=lambda pair: pair[0]["percent_left"])
-    left = window["percent_left"]
-    stop, warn = reserve
-    level = "stop" if left <= stop else "warn" if left <= warn else None
-    return level, f"{left}% left in its {label} window (resets {local_time(window['resets_at'])})"
-
-
-def reserve_note(account, reserve):
-    stop, warn = reserve
-    return f"{account}'s reserve stops runs at {stop}% left" + (f" and warns at {warn}%" if warn != stop else "")
+    """How the reserved windows stand: the most urgent level ("stop", "warn" or None) and a sentence about it."""
+    urgent = []
+    for key, (stop, warn) in reserve.items():
+        left = summary[key] and summary[key]["percent_left"]
+        if left is not None and left <= warn:
+            urgent.append(("stop" if left <= stop else "warn", left, key))
+    if not urgent:
+        return None, None
+    level, left, key = min(urgent, key=lambda standing: (standing[0] != "stop", standing[1]))
+    label = WINDOWS[key][1]
+    stop, warn = reserve[key]
+    note = f"Its {label} reserve stops runs at {stop}% left" + (f" and warns at {warn}%" if warn != stop else "")
+    return level, f"{left}% left in its {label} window (resets {local_time(summary[key]['resets_at'])}). {note}"
 
 
 def check_reserve_before_launch(account, email, shared, reserve):
@@ -351,10 +366,9 @@ def check_reserve_before_launch(account, email, shared, reserve):
         return
     level, standing = reserve_level(summary, reserve)
     if level == "stop":
-        raise SystemExit(f"{account} has {standing}. {reserve_note(account, reserve)}. Use another account, "
-                         f"or set {IGNORE_RESERVE}=1 to run anyway.")
+        raise SystemExit(f"{account} has {standing}. Use another account, or set {IGNORE_RESERVE}=1 to run anyway.")
     if level == "warn":
-        print(f"codex-account: {account} has {standing}. {reserve_note(account, reserve)}.", file=sys.stderr)
+        print(f"codex-account: {account} has {standing}.", file=sys.stderr)
 
 
 class ReserveWatcher:
@@ -384,13 +398,13 @@ class ReserveWatcher:
                 continue
             level, standing = reserve_level(summary, self.reserve)
             if level == "stop":
-                self.say(f"{self.account} has {standing}. {reserve_note(self.account, self.reserve)}; "
-                         f"interrupting Codex. Resume the session on another account.")
+                self.say(f"{self.account} has {standing}; interrupting Codex. "
+                         "Resume the session on another account.")
                 self.interrupted = True
                 self.codex.send_signal(signal.SIGINT)
             elif level == "warn" and not warned:
                 warned = True
-                self.say(f"{self.account} has {standing}. {reserve_note(self.account, self.reserve)}.")
+                self.say(f"{self.account} has {standing}.")
 
     @staticmethod
     def say(message):
@@ -536,8 +550,8 @@ def print_usage(account, summary):
         print(f"  {label}: {format_window(summary[key])}")
     if summary["limit_reason"]:
         print(f"  Limit reason: {summary['limit_reason']}")
-    if summary.get("reserve"):
-        print(f"  Reserve: stops runs at {summary['reserve']['stop']}% left, warns at {summary['reserve']['warn']}%")
+    for key, bounds in (summary.get("reserve") or {}).items():
+        print(f"  {WINDOWS[key][1]} reserve: stops runs at {bounds['stop']}% left, warns at {bounds['warn']}%")
     resets = summary["reset_credits"]
     print(f"  Reset credits: {resets['available_count']} available")
     for credit in resets["credits"]:
@@ -554,8 +568,10 @@ def usage(args, accounts, shared, reserves):
         raise SystemExit(f"Unknown account {args[0]!r}. Run `codex-account list` to see the accounts.")
     summaries = {name: account_usage(name, accounts[name], shared) for name in (args or accounts)}
     for name, summary in summaries.items():
-        stop_warn = reserves.get(name)
-        summary["reserve"] = None if stop_warn is None else {"stop": stop_warn[0], "warn": stop_warn[1]}
+        reserve = reserves.get(name)
+        summary["reserve"] = None if reserve is None else {
+            key: {"stop": stop, "warn": warn} for key, (stop, warn) in reserve.items()
+        }
     if as_json:
         print(json.dumps(summaries, indent=2))
     else:

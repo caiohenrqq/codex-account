@@ -114,12 +114,15 @@ Unknown values are `null`, and an account's `error` field is `null` when the che
 
 ### Keeping a reserve
 
-Add a `[reserve]` table to keep part of an account's usage for yourself. Each value is the percentage left, in either
-the 5-hour or the weekly window, whichever is lower:
+Add a `[reserve]` table to keep part of an account's usage for yourself. Reserves are off unless you add one. Each value
+is the percentage left. A number or pair covers both the 5-hour and the weekly window. A table covers only the windows
+it names, so `{ weekly = 10 }` lets you spend the 5-hour window freely but stops at 10% of the week:
 
 ```toml
 [reserve]
-work = [10, 15]   # [stop, warn]; a single number sets both
+work = [10, 15]                                   # [stop, warn]; a single number sets both
+personal = { weekly = 10 }                        # weekly window only
+shared = { five_hour = [5, 10], weekly = [15, 20] }
 ```
 
 When you start or resume a session on that account, `codex-account` checks its usage first. It warns at or below the
